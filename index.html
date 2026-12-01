@@ -688,6 +688,12 @@
     // |composite| below this = NO-TRADE zone. One constant drives the bias label, the counter-trend tag
     // AND the backtest, so what the scorecard calls "neutral" is exactly what the backtest treats as neutral.
     const NO_TRADE_BAND = 1.0;
+    // Economic engine: each indicator is scored on (a) the surprise vs consensus and (b) the change vs the previous release.
+    // Starting values, not fitted. With only one of the two available the old behaviour applies (surprise alone) or half-confidence (previous alone).
+    const SURPRISE_WEIGHT = 0.6, MOMENTUM_WEIGHT = 0.4, MOMENTUM_ONLY_CONF = 0.5;
+    // Typical release-to-release change per indicator (used to turn a change into a Z). Replaced by the measured std of changes
+    // from the stored history when 12+ points exist, kept within 0.5x-2x of these.
+    const MOM_STD = { cpi: 0.25, ppi: 0.45, pce: 0.12, unemployment: 0.15, gdp: 1.0, pmi: 2.0, ismServices: 2.0, nfp: 100, retail: 0.6, claims: 12 };
 
     // Actual vs. Consensus Economic Releases (Late Nov 2026 Calibration)
     const ECONOMIC_INDICATORS = [
@@ -1110,12 +1116,30 @@
       return Math.round(val * 10) / 10;
     }
 
+    function momentumStd(ind) {
+      const def = MOM_STD[ind.id] || ind.stdDev;
+      let ser = []; try { ser = HIST_DATA.series[ind.id] || []; } catch (_) {}
+      if (ser.length < 13) return def;
+      const d = []; for (let i = 1; i < ser.length; i++) d.push(ser[i][1] - ser[i - 1][1]);
+      const mu = d.reduce((a, b) => a + b, 0) / d.length;
+      const sd = Math.sqrt(d.reduce((a, b) => a + (b - mu) ** 2, 0) / d.length);
+      return clamp(sd, def * 0.5, def * 2);
+    }
+
     function computeIndicatorSurprises() {
       return state.indicators.map(ind => {
-        const have = typeof ind.actual === 'number' && typeof ind.expected === 'number' && !isNaN(ind.actual) && !isNaN(ind.expected);
+        const hasA = typeof ind.actual === 'number' && !isNaN(ind.actual);
+        const have = hasA && typeof ind.expected === 'number' && !isNaN(ind.expected);
+        const havePrev = hasA && !ind.policyOnly && typeof ind.previous === 'number' && !isNaN(ind.previous);
         const rawDiff = have ? ind.actual - ind.expected : 0;
         const directionalDiff = ind.invertRawSurprise ? -rawDiff : rawDiff;
-        const rawZ = clamp(directionalDiff / ind.stdDev, -1.0, 1.0);
+        const surpriseZ = clamp(directionalDiff / ind.stdDev, -1.0, 1.0);
+        const momDiff = havePrev ? ind.actual - ind.previous : 0;
+        const momZ = havePrev ? clamp((ind.invertRawSurprise ? -momDiff : momDiff) / momentumStd(ind), -1.0, 1.0) : 0;
+        const scored = have || havePrev;
+        const rawZ = have && havePrev ? SURPRISE_WEIGHT * surpriseZ + MOMENTUM_WEIGHT * momZ
+                   : have ? surpriseZ
+                   : havePrev ? MOMENTUM_ONLY_CONF * momZ : 0;
         // Strict 'Mon DD' check: V8 happily parses junk like '— 2026' as Jan 1, which would make a typed value look 300+ days old
         const relOk = /^[A-Za-z]{3}\s+\d{1,2}$/.test(String(ind.releaseDate || '').trim());
         let rel = relOk ? new Date(`${ind.releaseDate} ${new Date().getFullYear()}`) : new Date(NaN);
@@ -1125,12 +1149,14 @@
         if (rel > new Date()) rel.setFullYear(rel.getFullYear() - 1);
         const ageDays = Math.max(0, (Date.now() - rel.getTime()) / 86400000);
         const decay = Math.exp(-ageDays / (ind.decayDays || 21));   // monthly releases fade over ~3 weeks; weekly claims over ~1
-        const stale = !!ind.autoStale && have;       // had values, but no fresh auto value (e.g. FRED failed) and not typed in today
-        const zScore = (stale || !have) ? 0 : rawZ * decay;
+        const stale = !!ind.autoStale && scored;       // had values, but no fresh auto value (e.g. FRED failed) and not typed in today
+        const zScore = (stale || !scored) ? 0 : rawZ * decay;
         return {
           ...ind,
           stale,
-          missing: !have,
+          missing: !scored,
+          previousOnly: !have && havePrev,
+          surpriseZ, momZ, momDiff, havePrev,
           rawDiff,
           ageDays: Math.round(ageDays),
           decay,
@@ -1199,7 +1225,7 @@
     function setExplain(assetId, key, rec) { EXPLAIN[assetId + '.' + key] = rec; }
     // kind: live = recalculated from data | mixed = live data + a fixed number in the code | static = fixed table in the code
     const FACTOR_INFO = {
-      economicSurprise: { kind: 'live', what: 'How far the latest releases beat or missed consensus, as Z-scores, grouped into three channels (Growth, Inflation, Labor) and routed through this asset\'s sensitivity to each. The regime toggle decides whether strong growth and labor data is good or bad.', bull: 'Releases that help this asset in the current regime (cooler CPI; in a Growth regime, stronger jobs and growth).', bear: 'Hot inflation surprise; in an Inflation regime, strong jobs/growth that raise rate-hike risk.' },
+      economicSurprise: { kind: 'live', what: 'How far the latest releases beat or missed consensus AND how they moved versus the previous release, blended 60/40 into Z-scores, grouped into three channels (Growth, Inflation, Labor) and routed through this asset\'s sensitivity to each. The regime toggle decides whether strong growth and labor data is good or bad.', bull: 'Releases that help this asset in the current regime (cooler CPI; in a Growth regime, stronger jobs and growth).', bear: 'Hot inflation surprise; in an Inflation regime, strong jobs/growth that raise rate-hike risk.' },
       monetaryPolicy: { kind: 'live', what: 'Central-bank path: the Fed rate surprise plus the latest daily move in the 10Y yield (momentum), scaled by this asset\'s rate beta.', bull: 'Dovish surprise and falling yields.', bear: 'Hawkish surprise and rising yields.' },
       realYields: { kind: 'live', what: 'The LEVEL of the 10Y TIPS real yield against its own recent range. High real yields compete with long-duration assets and with gold.', bull: 'Real yields low or falling versus their range.', bear: 'Real yields high versus their range.' },
       earningsDemand: { kind: 'mixed', what: 'A fixed structural score for the asset (a number set in the code, NOT live data) plus a small modifier from the growth surprise channel. For gold it stands in for central-bank buying.', bull: 'Strong growth surprises lift equities (and slightly lower gold).', bear: 'Weak growth surprises hurt equities (and slightly help gold).' },
@@ -1249,7 +1275,7 @@
             ['Terms inflation / labor / growth', `${fx2(cpiTerm)} / ${fx2(laborTerm)} / ${fx2(growthTerm)}`]
           ],
           how: `Average of the three terms = ${fx2(aggSurprise)}, capped at ±1. Labor and growth are multiplied by ${growthRegimeSign} in this regime.`,
-          notes: surprises.map(x => x.missing ? `${x.name}: no data yet (excluded)` : x.stale ? `${x.name}: stale (excluded)` : `${x.name}: ${x.actual} vs ${x.expected} → Z ${fx2(x.zScore, 1)}`)
+          notes: surprises.map(x => x.missing ? `${x.name}: no data yet (excluded)` : x.stale ? `${x.name}: stale (excluded)` : `${x.name}: ${x.actual} vs exp ${x.expected ?? '—'}, prev ${x.previous ?? '—'} → Z ${fx2(x.zScore, 1)} (surprise ${x.expected == null ? 'n/a' : fx2(x.surpriseZ, 1)}, vs previous ${x.havePrev ? fx2(x.momZ, 1) : 'n/a'})`)
         });
         if (['cpi', 'ppi', 'pce', 'unemployment', 'nfp', 'claims', 'gdp', 'pmi', 'retail', 'ismServices'].some(id => sStale[id])) slots.push('economicSurprise');
         if (sStale.rates) slots.push('monetaryPolicy');
@@ -2015,7 +2041,7 @@
         const diffFormatted = item.missing ? '—' : `${diffSign}${diff.toFixed(dec)}${item.unit === 'pts' ? '' : item.unit}`;
         const zColor = item.zScore > 0 ? 'text-blue-300 bg-blue-500/15 border-blue-500/30' : item.zScore < 0 ? 'text-amber-300 bg-amber-500/15 border-amber-500/30' : 'text-gray-400 bg-gray-800 border-gray-700';
         const step = item.unit === 'k' ? 1 : 0.05;
-        const tags = `${item.stale ? ' <span class="px-1 rounded bg-amber-500/15 border border-amber-500/40 text-[9px] font-mono text-amber-300">STALE &rarr; 0</span>' : ''}${item.missing ? ' <span class="px-1 rounded bg-sky-500/15 border border-sky-500/40 text-[9px] font-mono text-sky-300">NEEDS INPUT</span>' : ''}${item.policyOnly ? ' <span class="px-1 rounded bg-gray-700/60 text-[9px] font-mono text-gray-300" title="This surprise feeds the Central Bank Policy slot, not the Economic Surprise slot">&rarr; CENTRAL BANK SLOT</span>' : ''}${item.needsConsensus && !item.missing ? ` <span class="px-1 rounded bg-amber-500/15 border border-amber-500/40 text-[9px] font-mono text-amber-300">NEW RELEASE: CHECK CONSENSUS</span> <button onclick="event.stopPropagation();confirmConsensus('${item.id}')" class="px-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-[9px] font-mono text-emerald-300 hover:bg-emerald-500/25">&#10003; still valid</button>` : ''}`;
+        const tags = `${item.stale ? ' <span class="px-1 rounded bg-amber-500/15 border border-amber-500/40 text-[9px] font-mono text-amber-300">STALE &rarr; 0</span>' : ''}${item.missing ? ' <span class="px-1 rounded bg-sky-500/15 border border-sky-500/40 text-[9px] font-mono text-sky-300">NEEDS INPUT</span>' : ''}${item.previousOnly ? ' <span class="px-1 rounded bg-sky-500/15 border border-sky-500/40 text-[9px] font-mono text-sky-300" title="No consensus entered: scored on the change vs the previous release only, at half confidence">VS PREVIOUS ONLY</span>' : ''}${item.policyOnly ? ' <span class="px-1 rounded bg-gray-700/60 text-[9px] font-mono text-gray-300" title="This surprise feeds the Central Bank Policy slot, not the Economic Surprise slot">&rarr; CENTRAL BANK SLOT</span>' : ''}${item.needsConsensus && !item.missing ? ` <span class="px-1 rounded bg-amber-500/15 border border-amber-500/40 text-[9px] font-mono text-amber-300">NEW RELEASE: CHECK CONSENSUS</span> <button onclick="event.stopPropagation();confirmConsensus('${item.id}')" class="px-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-[9px] font-mono text-emerald-300 hover:bg-emerald-500/25">&#10003; still valid</button>` : ''}`;
         return `
           <div class="bg-[#0b0f19] border border-gray-800 rounded-xl p-3 flex flex-col justify-between gap-2">
             <div class="flex items-start justify-between gap-1 cursor-pointer group" onclick="openIndicatorChart('${item.id}')" title="Click for the history chart">
@@ -2025,7 +2051,7 @@
               </div>
               <span class="px-1.5 py-0.5 rounded text-[10px] font-mono border ${zColor} shrink-0">Z: ${formatSignedScore(item.zScore)}</span>
             </div>
-            <div class="grid grid-cols-2 gap-1.5 text-[11px] font-mono mt-1">
+            <div class="grid grid-cols-3 gap-1.5 text-[11px] font-mono mt-1">
               <label class="bg-gray-900 border border-gray-800 rounded px-2 py-1 flex flex-col">
                 <span class="text-[9px] text-gray-500 uppercase">Actual (${item.unit})</span>
                 <input type="number" step="${step}" placeholder="enter" value="${item.actual ?? ''}" onchange="updateEconomicInput('${item.id}', 'actual', this.value)" class="bg-transparent text-white font-bold focus:outline-none focus:text-emerald-300 w-full mt-0.5" />
@@ -2034,10 +2060,14 @@
                 <span class="text-[9px] ${item.expectedIsProxy ? 'text-sky-300' : 'text-gray-500'} uppercase">${item.expectedIsProxy ? 'Expected (4-wk avg)' : 'Expected'}</span>
                 <input type="number" step="${step}" placeholder="enter" value="${item.expected ?? ''}" onchange="updateEconomicInput('${item.id}', 'expected', this.value)" class="bg-transparent text-gray-300 font-semibold focus:outline-none focus:text-blue-300 w-full mt-0.5" />
               </label>
+              ${item.policyOnly ? '' : `<label class="bg-gray-900 border border-gray-800 rounded px-2 py-1 flex flex-col" title="Previous release (auto from FRED; type it for the ISM PMIs)">
+                <span class="text-[9px] text-gray-500 uppercase">Previous</span>
+                <input type="number" step="${step}" placeholder="enter" value="${item.previous ?? ''}" onchange="updateEconomicInput('${item.id}', 'previous', this.value)" class="bg-transparent text-gray-400 font-semibold focus:outline-none focus:text-blue-300 w-full mt-0.5" />
+              </label>`}
             </div>
-            <div class="flex items-center justify-between text-[10px] font-mono text-gray-400 pt-0.5 border-t border-gray-800/60">
-              <span>Surprise: <strong class="text-gray-200">${diffFormatted}</strong></span>
-              <span>${item.isRateOrInflation ? 'Rate/CPI Shock' : (inflReg ? 'Hawkish Feed' : 'Growth Feed')}</span>
+            <div class="text-[10px] font-mono text-gray-400 pt-0.5 border-t border-gray-800/60 space-y-0.5" title="${item.isRateOrInflation ? 'Rate/CPI shock' : (inflReg ? 'Hawkish feed' : 'Growth feed')}">
+              <div class="flex items-center justify-between"><span>Surprise: <strong class="text-gray-200">${diffFormatted}</strong></span><span class="text-gray-500">${item.missing || item.expected == null ? '' : 'Z ' + formatSignedScore(round1(item.surpriseZ))}</span></div>
+              ${item.policyOnly ? '' : `<div class="flex items-center justify-between"><span>vs previous: <strong class="text-gray-200">${item.havePrev ? (item.momDiff > 0 ? '+' : '') + item.momDiff.toFixed(dec) + (item.unit === 'pts' ? '' : item.unit) : '—'}</strong></span><span class="text-gray-500">${item.havePrev ? 'Z ' + formatSignedScore(round1(item.momZ)) : ''}</span></div>`}
             </div>
           </div>`;
       };
@@ -2760,7 +2790,7 @@
       const { age, failed } = meta, si = state.staleInputs || {};
       const hasVals = i => typeof i.actual === 'number' && typeof i.expected === 'number';
       const staleList = [...Object.keys(si).filter(k => si[k]), ...state.indicators.filter(i => i.autoStale && hasVals(i)).map(i => i.id)];
-      const missingList = state.indicators.filter(i => !hasVals(i)).map(i => i.id);
+      const missingList = state.indicators.filter(i => !hasVals(i) && !(typeof i.actual === 'number' && typeof i.previous === 'number' && !i.policyOnly)).map(i => i.id);
       const need = state.indicators.filter(i => i.needsConsensus && hasVals(i)).map(i => i.name);
       const fresh = age !== null && (age < 36 || snapshotIsCurrent(state.autoUpdated)) && !failed.length && !need.length && !staleList.length && !missingList.length;
       pill.textContent = `AUTO-DATA ${age === null ? '?' : age.toFixed(0) + 'h old'}${failed.length ? ' | FAILED: ' + failed.join(',') : ''}${staleList.length ? ' | STALE(scored 0): ' + staleList.join(',') : ''}${need.length ? ' | UPDATE CONSENSUS: ' + need.join(',') : ''}${missingList.length ? ' | NEEDS INPUT: ' + missingList.join(',') : ''}${!state.fgReliable ? ' | F&G=proxy(excluded)' : ''}`;
@@ -2809,6 +2839,8 @@
         // on/after the release data.json knows about; a newer release replaces it (FRED / consensus.json are the source of truth).
         const typedActual = !!i.actualDate && (!v.releaseISO || i.actualDate >= v.releaseISO);
         if (v.actual != null && !typedActual) { i.actual = v.actual; i.actualDate = null; if (v.releaseDate) i.releaseDate = v.releaseDate; }
+        const typedPrev = !!i.previousDate && (!v.releaseISO || i.previousDate >= v.releaseISO);   // a newer release replaces a typed previous
+        if (v.previous != null && !typedPrev) { i.previous = v.previous; i.previousDate = null; }
         if (v.expected != null && !i.expectedDate) { i.expected = v.expected; i.expectedIsProxy = false; }
         else if (v.expected == null && v.expectedProxy != null && !i.expectedDate) { i.expected = v.expectedProxy; i.expectedIsProxy = true; }   // weekly claims: 4-week average stands in for consensus
         // Consensus freshness: a release newer than your last consensus entry means the Expected value may belong to the previous release
@@ -2990,14 +3022,24 @@
           const have = typeof r.actual === 'number' && typeof r.expected === 'number';
           const diff = have ? r.actual - r.expected : null;
           const z = have ? clamp((ind.invertRawSurprise ? -diff : diff) / ind.stdDev, -1, 1) : null;
+          let prev = null;
+          if (!fromLog) { const k = allPts.map(q => q.d <= r.d).lastIndexOf(true); if (k > 0) prev = allPts[k - 1].v; }
+          else { const o = rows[rows.indexOf(r) + 1]; if (o && typeof o.actual === 'number') prev = o.actual; }
+          const dp = (typeof r.actual === 'number' && prev != null && !ind.policyOnly) ? r.actual - prev : null;
+          const mz = dp == null ? null : clamp((ind.invertRawSurprise ? -dp : dp) / momentumStd(ind), -1, 1);
+          const sc = (z != null && mz != null) ? SURPRISE_WEIGHT * z + MOMENTUM_WEIGHT * mz : z != null ? z : mz != null ? MOMENTUM_ONLY_CONF * mz : null;
+          const scc = sc == null ? 'text-gray-500' : sc > 0.05 ? 'text-blue-300' : sc < -0.05 ? 'text-amber-300' : 'text-gray-400';
           const zc = z == null ? 'text-gray-500' : z > 0.05 ? 'text-blue-300' : z < -0.05 ? 'text-amber-300' : 'text-gray-400';
           return `<tr class="border-t border-gray-800/70"><td class="py-1 pr-3 text-gray-400">${r.d}${r.typed ? ' <span class="text-[9px] text-emerald-300">typed</span>' : ''}</td>
             <td class="py-1 pr-3 text-white tabular-nums">${indFmt(r.actual, ind.unit)}</td>
             <td class="py-1 pr-3 text-gray-300 tabular-nums">${indFmt(r.expected, ind.unit)}${r.proxy ? ' <span class="text-[9px] text-sky-300">4wk avg</span>' : ''}</td>
             <td class="py-1 pr-3 tabular-nums text-gray-300">${diff == null ? '—' : (diff > 0 ? '+' : '') + diff.toFixed(ind.unit === 'k' ? 0 : ind.unit === 'pts' ? 1 : 2)}</td>
-            <td class="py-1 tabular-nums ${zc}">${z == null ? '—' : formatSignedScore(round1(z))}</td></tr>`;
+            <td class="py-1 pr-3 tabular-nums ${zc}">${z == null ? '—' : formatSignedScore(round1(z))}</td>
+            <td class="py-1 pr-3 tabular-nums text-gray-300">${dp == null ? '—' : (dp > 0 ? '+' : '') + dp.toFixed(ind.unit === 'k' ? 0 : ind.unit === 'pts' ? 1 : 2)}</td>
+            <td class="py-1 pr-3 tabular-nums ${mz == null ? 'text-gray-500' : mz > 0.05 ? 'text-blue-300' : mz < -0.05 ? 'text-amber-300' : 'text-gray-400'}">${mz == null ? '—' : formatSignedScore(round1(mz))}</td>
+            <td class="py-1 tabular-nums font-bold ${scc}">${sc == null ? '—' : formatSignedScore(round1(sc))}</td></tr>`;
         }).join('');
-        table = `<div class="overflow-x-auto"><table class="w-full text-left text-[11px] font-mono"><thead><tr class="text-[9px] uppercase text-gray-500"><th class="pb-1 pr-3 font-normal">Release</th><th class="pb-1 pr-3 font-normal">Actual</th><th class="pb-1 pr-3 font-normal">Expected</th><th class="pb-1 pr-3 font-normal">Surprise</th><th class="pb-1 font-normal">Z (before decay)</th></tr></thead><tbody>${tr}</tbody></table></div>`;
+        table = `<div class="overflow-x-auto"><table class="w-full text-left text-[11px] font-mono"><thead><tr class="text-[9px] uppercase text-gray-500"><th class="pb-1 pr-3 font-normal">Release</th><th class="pb-1 pr-3 font-normal">Actual</th><th class="pb-1 pr-3 font-normal">Expected</th><th class="pb-1 pr-3 font-normal">Surprise</th><th class="pb-1 pr-3 font-normal">Surprise Z</th><th class="pb-1 pr-3 font-normal">vs prev</th><th class="pb-1 pr-3 font-normal">Prev Z</th><th class="pb-1 font-normal">Score (pre-decay)</th></tr></thead><tbody>${tr}</tbody></table></div>`;
       }
       document.getElementById('ind-body').innerHTML = `${controls}${chart}${stats}
         <div><div class="text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1.5">Release log: actual vs. consensus</div>${table}</div>`;
@@ -3279,7 +3321,7 @@
     }
     function updateEconomicInput(id, field, rawVal) {
       const target = state.indicators.find(i => i.id === id);
-      if (target && rawVal === '' && (field === 'expected' || field === 'actual')) {
+      if (target && rawVal === '' && (field === 'expected' || field === 'actual' || field === 'previous')) {
         // Clearing a field removes your typed value, so the file / automatic baseline applies again
         target[field] = null; target[field + 'Date'] = null; if (field === 'expected') { target.needsConsensus = false; target.expectedIsProxy = false; }
         loadAutoData().catch(() => {}).finally(() => { applyQuantModel(); saveState(); renderAll(); });
@@ -3292,6 +3334,7 @@
       target.manualDate = todayKey();
       if (field === 'expected') { target.expectedDate = todayKey(); target.needsConsensus = false; target.expectedIsProxy = false; }
       if (field === 'actual') target.actualDate = todayKey();
+      if (field === 'previous') target.previousDate = todayKey();
       target.autoStale = false;   // a value you typed is fresh by definition
       renderAutoPill();
       applyQuantModel();
@@ -3392,7 +3435,7 @@
       let md = `### Macro & Sentiment Scorecard (${nowStr})\n`;
       md += `- **Macro Anchors:** US 10Y: \`${state.macro.us10y.val.toFixed(2)}%\` | US 2Y: \`${state.macro.us2y.val.toFixed(2)}%\` | VIX: \`${state.macro.vix.val.toFixed(2)}\` | DXY: \`${state.macro.dxy.val.toFixed(2)}\`\n`;
       md += `- **Regime & Sentiment:** \`${state.macroRegime === 'inflation' ? 'Inflation Focus (Good = Bad)' : 'Growth Focus (Good = Good)'}\` | CNN Fear & Greed: \`${fgSignals.fg}/100 (${fgSignals.zone})\` (${state.fearGreedMode.toUpperCase()})\n`;
-      md += `- **Economic Surprises:** ${surprises.filter(s => !s.missing).map(s => `${s.name}: \`${s.actual}${s.unit}\` vs \`${s.expected}${s.unit}\` (Z:${formatSignedScore(s.zScore)})`).join(' | ')}\n\n`;
+      md += `- **Economic Surprises:** ${surprises.filter(s => !s.missing).map(s => `${s.name}: \`${s.actual}${s.unit}\` vs exp \`${s.expected ?? '—'}\`, prev \`${s.previous ?? '—'}\` (Z:${formatSignedScore(s.zScore)})`).join(' | ')}\n\n`;
       md += `| Asset | Spot Price | Fundamental | Sentiment | Composite | Overall Bias | COT Long (Wk Chg) | Alerts |\n`;
       md += `| :--- | :---: | :---: | :---: | :---: | :--- | :---: | :--- |\n`;
 

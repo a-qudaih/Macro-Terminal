@@ -204,6 +204,16 @@ def main():
         if failed: raise RuntimeError(" | ".join(failed))
     run("history", history_block)
 
+    # "Previous" release value for the Economic Engine's vs-previous score. FRED series are revised, so this is the revised prior value.
+    # For the daily Fed-rate series (steps) it is the level before the last change.
+    for k, pts in hist["series"].items():
+        if k not in out["indicators"] or len(pts) < 2: continue
+        last = pts[-1][1]
+        prevpt = next((q for q in reversed(pts[:-1]) if q[1] != last), None) if k == "rates" else pts[-2]
+        if prevpt: out["indicators"][k]["previous"] = round(prevpt[1], 3); out["indicators"][k]["previousDate"] = prevpt[0]
+    for k, v in cons.get("previous", {}).items():          # ISM PMIs are not on FRED: type the prior reading in consensus.json
+        out["indicators"].setdefault(k, {})["previous"] = v
+
     # Release log: one entry per indicator per release. An Expected value is only logged when it is current
     # (needsConsensus False), otherwise it may still belong to the previous release.
     for k, v in out["indicators"].items():
@@ -218,6 +228,11 @@ def main():
             e["expected"] = v["expectedProxy"]; e["proxy"] = True        # 4-week average stand-in (claims)
         log.sort(key=lambda x: x["releaseISO"])
         del log[:-RELEASE_LOG_MAX]
+    for k in ("pmi", "ismServices"):
+        v = out["indicators"].get(k, {})
+        if v.get("previous") is None:
+            older = [x for x in hist["releases"].get(k, []) if x["releaseISO"] < v.get("releaseISO", "") and x.get("actual") is not None]
+            if older: v["previous"] = older[-1]["actual"]
     json.dump(hist, open(hp, "w"), indent=1)
     open(os.path.join(HERE, "history.js"), "w").write("window.AUTO_HISTORY = " + json.dumps(hist) + ";\n")
 

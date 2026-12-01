@@ -1,5 +1,20 @@
 # Macro Terminal: changes in this version
 
+## Economic engine now scores the change vs the previous release, not only the surprise vs consensus
+- Each indicator's Z blends two parts: **surprise** (actual vs expected) and **momentum** (actual vs the previous release),
+  `0.6 * surprise Z + 0.4 * momentum Z`. Direction is the same as before (unemployment and claims inverted); channels, weights and regime logic are unchanged.
+- **No consensus? It still scores.** NFP, retail, PPI, core PCE and ISM Services no longer sit at 0: with an actual and a previous value they are scored on
+  the change alone at half confidence (tagged VS PREVIOUS ONLY). With neither, they stay NEEDS INPUT. With no previous value, the score is exactly the old one
+  (regression-tested against the previous version).
+- **Previous comes automatically** from the FRED series `fetch_data.py` already stores (revised prior value; for the Fed rate, the level before the last change).
+  ISM PMIs are not on FRED: type "Previous" on the card, set `previous` in consensus.json, or let the release log supply it after the next release.
+  A typed Previous is replaced when a newer release arrives; clear the box to go back to the automatic value.
+- **Scale:** the change is divided by the indicator's typical release-to-release move (`MOM_STD`, starting values), replaced by the measured std of changes from
+  `history.json` once 12+ points exist (kept within 0.5x-2x of the starting value).
+- Cards show a Previous box plus "Surprise" and "vs previous" lines with their Z; the chart's release table adds prev, change, prev Z and the blended score.
+- `SURPRISE_WEIGHT`, `MOMENTUM_WEIGHT`, `MOMENTUM_ONLY_CONF` and `MOM_STD` are reasoned starting values, not fitted. Scores will move slightly from the last version
+  because most indicators now have a previous value.
+
 ## Added: click any Economic Surprise indicator for its history chart
 - **Click any card** in the Surprise Engine (name/header area) to open a chart: line of the stored history, dashed average,
   hollow diamonds where a consensus (expected) was logged, hover for date/value/expected, 1Y / 2Y / 5Y / All, latest / prior / average / percentile,

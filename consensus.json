@@ -21,5 +21,9 @@
     "gdp": "2026-10-29",
     "pmi": "2026-11-02",
     "nfp": "2026-11-06"
+  },
+  "previous": {
+    "pmi": null,
+    "ismServices": null
   }
 }
