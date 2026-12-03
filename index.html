@@ -691,6 +691,8 @@
     // Economic engine: each indicator is scored on (a) the surprise vs consensus and (b) the change vs the previous release.
     // Starting values, not fitted. With only one of the two available the old behaviour applies (surprise alone) or half-confidence (previous alone).
     const SURPRISE_WEIGHT = 0.6, MOMENTUM_WEIGHT = 0.4, MOMENTUM_ONLY_CONF = 0.5;
+    // Price Structure slot: distance from the 21-day and 50-day SMAs (reasoned starting weights, not fitted; the 200-day stays as the COUNTER-TREND / F&G regime check)
+    const TREND_W21 = 8, TREND_W50 = 12, TREND_W_DAY = 0.12;
     // Typical release-to-release change per indicator (used to turn a change into a Z). Replaced by the measured std of changes
     // from the stored history when 12+ points exist, kept within 0.5x-2x of these.
     const MOM_STD = { cpi: 0.25, ppi: 0.45, pce: 0.12, unemployment: 0.15, gdp: 1.0, pmi: 2.0, ismServices: 2.0, nfp: 100, retail: 0.6, claims: 12 };
@@ -754,7 +756,7 @@
 
     const SENTIMENT_FACTORS = [
       { key: 'fearGreedOverlay', label: '1. Auto CNN Fear & Greed Contrarian', hint: 'Auto-linked to the 0–100 Fear & Greed gauge (CNN; the Crypto index for BTC)', autoLocked: true, sourceTag: 'AUTO: FEAR & GREED' },
-      { key: 'priceStructure', label: '2. Price Structure & 50/200 SMA Distance', hint: 'Distance vs 50-day & 200-day SMAs + trend momentum' },
+      { key: 'priceStructure', label: '2. Price Structure & 21/50 SMA Distance', hint: 'Distance vs 21-day & 50-day SMAs + trend momentum' },
       { key: 'cotPositioning', label: '3. COT Institutional Positioning & Shift', hint: 'CFTC 3-yr COT index (percentile of non-commercial long %) + weekly flow (half weight)' },
       { key: 'crossAssetVol', label: '4. Cross-Asset Volatility & Credit Spreads', hint: 'VIX/VIX3M term structure + high-yield credit spread. VIX level excluded (already inside Fear & Greed)' },
       { key: 'seasonalityCatalyst', label: '5. Seasonality & Geopolitical Risk Premium', hint: 'Historical seasonal bias & safe-haven event premium' }
@@ -1233,7 +1235,7 @@
       fearGreedOverlay: { kind: 'live', what: 'CNN Fear & Greed turned into a score at half weight. In Contrarian mode extremes are faded, and the fade is halved when price trend disagrees. A VIX-proxy value is excluded.', bull: 'Extreme fear (contrarian). Moderate greed in a trend.', bear: 'Extreme greed (contrarian). Fear that is still building.' },
       cotPositioning: { kind: 'live', what: 'CFTC non-commercial positioning: where long % sits in its own 3-year range (COT index), a fade when positioning is crowded, plus the weekly change at half weight.', bull: 'Positioning above neutral but not crowded, longs rising, or washed-out shorts (index below 10).', bear: 'Crowded longs (index above 90) or longs being cut.' },
       crossAssetVol: { kind: 'live', what: 'Market stress from the VIX/VIX3M term structure and the high-yield credit spread. VIX level is excluded because it is already inside Fear & Greed.', bull: 'Calm: term structure in contango, tight credit spreads (for gold, mild stress helps).', bear: 'Stress: backwardation and widening credit spreads.' },
-      priceStructure: { kind: 'live', what: 'Trend: distance of price from its 50-day and 200-day averages plus today\'s move (weights 14 / 6 / 0.12).', bull: 'Price above both averages and rising.', bear: 'Price below both averages and falling.' },
+      priceStructure: { kind: 'live', what: 'Trend: distance of price from its 21-day and 50-day averages plus today\'s move (weights 8 / 12 / 0.12). The 200-day average is no longer scored here; it still drives the COUNTER-TREND tag and the Fear & Greed gate.', bull: 'Price above both averages and rising.', bear: 'Price below both averages and falling.' },
       seasonalityCatalyst: { kind: 'static', what: 'A fixed month-by-month tilt (one table for equities, one for gold) from a table in the code. It is not a live signal.', bull: 'Months that have historically been firm.', bear: 'Months that have historically been weak.' }
     };
 
@@ -1415,20 +1417,30 @@
           notes: []
         });
 
-        // Price Structure & 50/200 SMA Distance
+        // Price Structure & 21/50 SMA Distance (falls back to the old 50/200 read until data carries sma21)
         const dist50 = (asset.price - asset.sma50) / asset.sma50;
         const dist200 = (asset.price - asset.sma200) / asset.sma200;
-        const trendScore = clamp(((dist50 * 14) + (dist200 * 6) + (asset.changePct * 0.12)) * cl.trend, -1.0, 1.0);   // trend scale: more volatile assets move further per % of trend
+        const hasS21 = typeof asset.sma21 === 'number' && asset.sma21 > 0;
+        const dist21 = hasS21 ? (asset.price - asset.sma21) / asset.sma21 : null;
+        const trendRaw = hasS21
+          ? dist21 * TREND_W21 + dist50 * TREND_W50 + asset.changePct * TREND_W_DAY
+          : dist50 * 14 + dist200 * 6 + asset.changePct * 0.12;
+        const trendScore = clamp(trendRaw * cl.trend, -1.0, 1.0);   // trend scale: more volatile assets move further per % of trend
         asset.sentiment.priceStructure = round1(trendScore);
         setExplain(asset.id, 'priceStructure', {
           value: asset.sentiment.priceStructure, src: `Yahoo prices (${asset.source || 'data.json'})`,
-          inputs: [
+          inputs: hasS21 ? [
+            ['Price vs 21-day average', `${fx2(dist21 * 100, 1)}%  × ${TREND_W21} = ${fx2(dist21 * TREND_W21)}`],
+            ['Price vs 50-day average', `${fx2(dist50 * 100, 1)}%  × ${TREND_W50} = ${fx2(dist50 * TREND_W50)}`],
+            ['Daily change', `${fx2(asset.changePct, 2)}%  × ${TREND_W_DAY} = ${fx2(asset.changePct * TREND_W_DAY)}`]
+          ] : [
             ['Price vs 50-day average', `${fx2(dist50 * 100, 1)}%  × 14 = ${fx2(dist50 * 14)}`],
             ['Price vs 200-day average', `${fx2(dist200 * 100, 1)}%  × 6 = ${fx2(dist200 * 6)}`],
             ['Daily change', `${fx2(asset.changePct, 2)}%  × 0.12 = ${fx2(asset.changePct * 0.12)}`]
           ],
-          how: `Sum${cl.trend !== 1 ? ' × ' + cl.trend + ' (volatility scale for this asset class)' : ''} = ${fx2((dist50 * 14 + dist200 * 6 + asset.changePct * 0.12) * cl.trend)}, capped ±1. This is trend confirmation, not sentiment in the narrow sense.`,
-          notes: []
+          how: `Sum${cl.trend !== 1 ? ' × ' + cl.trend + ' (volatility scale for this asset class)' : ''} = ${fx2(trendRaw * cl.trend)}, capped ±1. This is trend confirmation, not sentiment in the narrow sense.` +
+               (hasS21 ? ` Price is ${fx2(dist200 * 100, 1)}% from the 200-day average, which is not scored here but drives the COUNTER-TREND tag.` : ''),
+          notes: hasS21 ? [] : ['21-day average not in the data yet: using the old 50/200 read. Run fetch_data.py once (or wait for the next scheduled run).']
         });
 
         // COT Institutional Positioning & Shift
@@ -1638,15 +1650,17 @@
         const prevClose = closes[closes.length - 2] || meta.chartPreviousClose || price;
         const changePct = prevClose ? ((price - prevClose) / prevClose) * 100 : 0;
 
+        const slice21 = closes.slice(-21);
         const slice50 = closes.slice(-50);
         const slice200 = closes.slice(-200);
+        const sma21 = slice21.length ? slice21.reduce((a, b) => a + b, 0) / slice21.length : price;
         const sma50 = slice50.length ? slice50.reduce((a, b) => a + b, 0) / slice50.length : price;
         const sma200 = slice200.length ? slice200.reduce((a, b) => a + b, 0) / slice200.length : price;
 
         const s60 = closes.slice(-60);
         const mu = s60.length ? s60.reduce((a, b) => a + b, 0) / s60.length : null;
         const sd = s60.length > 5 ? Math.sqrt(s60.reduce((a, b) => a + (b - mu) ** 2, 0) / s60.length) : null;
-        return { price, prevClose, changePct, sma50, sma200, mu, sd };
+        return { price, prevClose, changePct, sma21, sma50, sma200, mu, sd };
       } catch (_) {
         clearTimeout(timeoutId);
         return null;
@@ -1683,6 +1697,7 @@
           asset.price = quote.price;
           asset.prevClose = quote.prevClose;
           asset.changePct = quote.changePct;
+          asset.sma21 = quote.sma21;
           asset.sma50 = quote.sma50;
           asset.sma200 = quote.sma200;
           asset.source = 'Live Feed';
@@ -2057,7 +2072,7 @@
                 <input type="number" step="${step}" placeholder="enter" value="${item.actual ?? ''}" onchange="updateEconomicInput('${item.id}', 'actual', this.value)" class="bg-transparent text-white font-bold focus:outline-none focus:text-emerald-300 w-full mt-0.5" />
               </label>
               <label class="bg-gray-900 border ${item.expectedIsProxy ? 'border-sky-500/40' : 'border-gray-800'} rounded px-2 py-1 flex flex-col" ${item.expectedIsProxy ? 'title="No consensus entered: using the average of the previous 4 weeks as a stand-in. Type a consensus to replace it; clear the box to return to this."' : ''}>
-                <span class="text-[9px] ${item.expectedIsProxy ? 'text-sky-300' : 'text-gray-500'} uppercase">${item.expectedIsProxy ? 'Expected (4-wk avg)' : 'Expected'}</span>
+                <span class="text-[9px] ${item.expectedIsProxy ? 'text-sky-300' : 'text-gray-500'} uppercase" ${item.expectedSource && !item.expectedDate && !item.expectedIsProxy ? `title="Auto-filled from web search. Source: ${item.expectedSource}"` : ''}>${item.expectedIsProxy ? 'Expected (4-wk avg)' : item.expectedSource && !item.expectedDate ? 'Expected (auto)' : 'Expected'}</span>
                 <input type="number" step="${step}" placeholder="enter" value="${item.expected ?? ''}" onchange="updateEconomicInput('${item.id}', 'expected', this.value)" class="bg-transparent text-gray-300 font-semibold focus:outline-none focus:text-blue-300 w-full mt-0.5" />
               </label>
               ${item.policyOnly ? '' : `<label class="bg-gray-900 border border-gray-800 rounded px-2 py-1 flex flex-col" title="Previous release (auto from FRED; type it for the ISM PMIs)">
@@ -2244,7 +2259,8 @@
       const dist50 = ((asset.price - asset.sma50) / asset.sma50) * 100;
       const dist200 = ((asset.price - asset.sma200) / asset.sma200) * 100;
       const smaEl = document.getElementById('inspector-sma-status');
-      smaEl.textContent = `${dist50 >= 0 ? '+' : ''}${dist50.toFixed(1)}% vs 50d SMA | ${dist200 >= 0 ? '+' : ''}${dist200.toFixed(1)}% vs 200d SMA`;
+      const dist21 = (typeof asset.sma21 === 'number' && asset.sma21 > 0) ? ((asset.price - asset.sma21) / asset.sma21) * 100 : null;
+      smaEl.textContent = (dist21 == null ? '' : `${dist21 >= 0 ? '+' : ''}${dist21.toFixed(1)}% vs 21d SMA | `) + `${dist50 >= 0 ? '+' : ''}${dist50.toFixed(1)}% vs 50d SMA | ${dist200 >= 0 ? '+' : ''}${dist200.toFixed(1)}% vs 200d SMA`;
       smaEl.className = dist50 >= 0 ? 'text-emerald-400' : 'text-rose-400';
 
       const compEl = document.getElementById('inspector-composite-score');
@@ -2825,7 +2841,7 @@
       si.real10y = !m.real10y || isOld(m.real10y, 7);   // FRED daily series: stale after 7 days
       si.hyOAS = !m.hyOAS || isOld(m.hyOAS, 7);
 
-      Object.entries(d.prices || {}).forEach(([id, p]) => { const a = state.assets[id]; if (a && p) Object.assign(a, { price: p.price, prevClose: p.prevClose, changePct: p.changePct, sma50: p.sma50, sma200: p.sma200, source: 'data.json' }); });
+      Object.entries(d.prices || {}).forEach(([id, p]) => { const a = state.assets[id]; if (a && p) Object.assign(a, { price: p.price, prevClose: p.prevClose, changePct: p.changePct, sma21: p.sma21, sma50: p.sma50, sma200: p.sma200, source: 'data.json' }); });
       Object.entries(d.cot || {}).forEach(([id, c]) => {
         const a = state.assets[id]; if (!a || !c) return;
         const manual = a.cot.manualDate === T;
@@ -2841,7 +2857,7 @@
         if (v.actual != null && !typedActual) { i.actual = v.actual; i.actualDate = null; if (v.releaseDate) i.releaseDate = v.releaseDate; }
         const typedPrev = !!i.previousDate && (!v.releaseISO || i.previousDate >= v.releaseISO);   // a newer release replaces a typed previous
         if (v.previous != null && !typedPrev) { i.previous = v.previous; i.previousDate = null; }
-        if (v.expected != null && !i.expectedDate) { i.expected = v.expected; i.expectedIsProxy = false; }
+        if (v.expected != null && !i.expectedDate) { i.expected = v.expected; i.expectedIsProxy = false; i.expectedSource = v.expectedSource || null; }
         else if (v.expected == null && v.expectedProxy != null && !i.expectedDate) { i.expected = v.expectedProxy; i.expectedIsProxy = true; }   // weekly claims: 4-week average stands in for consensus
         // Consensus freshness: a release newer than your last consensus entry means the Expected value may belong to the previous release
         i.needsConsensus = i.expectedDate ? !!(v.releaseISO && v.releaseISO > i.expectedDate) : !!v.needsConsensus;

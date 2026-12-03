@@ -1,5 +1,26 @@
 # Macro Terminal: changes in this version
 
+## Price Structure now uses 21/50 SMA distance
+- Slot 2 scores distance from the **21-day** and **50-day** SMAs: `dist21 * 8 + dist50 * 12 + daily change * 0.12`, times the asset-class trend scale, capped +/-1.
+  Starting weights (`TREND_W21`, `TREND_W50`, `TREND_W_DAY` in index.html), not fitted. The total weight on distance is unchanged from the old 14 / 6 split.
+- The **200-day SMA is no longer scored** in this slot. It still drives the COUNTER-TREND tag and the Fear & Greed gate, and the inspector shows all three distances.
+- `fetch_data.py` now writes `sma21` for every price series, and the browser live feed computes it too.
+- Until `data.json` carries `sma21` (the next run of fetch_data.py), the slot falls back to the old 50/200 read and says so in its click-for-details notes.
+- Tested in headless Chromium with a simulated `sma21` and with none (fallback); not run against live Yahoo data.
+
+## Automatic consensus and ISM data (optional): Claude API + web search
+- With `ANTHROPIC_API_KEY` set, `fetch_data.py` looks up, for all 11 indicators, the consensus forecast of the latest release, and for ISM Manufacturing / ISM Services
+  (not on FRED) the actual, previous and forecast. Without the key nothing changes. Results are cached in `auto_consensus.json` (commit it), so most days make no API call:
+  a lookup runs only when FRED shows a newer release than the cached one (weekly for claims), during the first week of the month for ISM, or once a day after a rejected attempt.
+- **Guards (a wrong number is rejected, never scored):** the page the figure came from must be a URL the search tool actually returned; for FRED-backed indicators the
+  actual found must match FRED's actual (same release); values must fall in a plausible range; a forecast further than 6 typical surprises from the actual is dropped;
+  the release date must be within the last 110 days. Rejections appear in the banner as FAILED: ai_<indicator>.
+- The lookup also supplies the real release date, so decay starts from the true release day. Cards show "Expected (auto)" with the source URL on hover.
+- consensus.json is now optional and no longer blanks values with `null`; a manual value wins only if its `asOf` is not older than the release the lookup covers. A value typed on the page still wins over everything.
+- Needs: repo secret `ANTHROPIC_API_KEY`, web search enabled for the organization in the Anthropic Console, and `auto_consensus.json` added to the workflow's `git add`.
+  `CLAUDE_MODEL` (default claude-sonnet-5-5) and `FORCE_AI=1` (ignore the cache) are optional environment variables.
+- Tested with a mocked API (accept and reject paths); not run against the live API.
+
 ## Economic engine now scores the change vs the previous release, not only the surprise vs consensus
 - Each indicator's Z blends two parts: **surprise** (actual vs expected) and **momentum** (actual vs the previous release),
   `0.6 * surprise Z + 0.4 * momentum Z`. Direction is the same as before (unemployment and claims inverted); channels, weights and regime logic are unchanged.

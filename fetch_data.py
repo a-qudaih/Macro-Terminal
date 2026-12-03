@@ -2,9 +2,10 @@
 """Daily data fetcher for the Macro Terminal. Python stdlib only.
 Env: FRED_API_KEY (free, fred.stlouisfed.org). Optional file: consensus.json (your expected values; actuals FRED does not carry: ISM PMIs).
 Writes data.json (for GitHub Pages / http) and data.js (for opening the HTML straight from disk).
+Optional: ANTHROPIC_API_KEY turns on the automatic consensus / ISM lookup (Claude API + web search, cached in auto_consensus.json).
 Also writes history.json / history.js: the time series behind each Economic Surprise indicator (charts) and a permanent
 release log of every actual + expected pair, so the history keeps growing in the repo."""
-import json, os, math, urllib.request, urllib.parse, datetime as dt
+import json, os, re, time, math, urllib.request, urllib.parse, urllib.error, datetime as dt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEY = os.environ.get("FRED_API_KEY", "")
@@ -49,7 +50,7 @@ def yahoo(sym):
     prev = c[-2]  # NOT meta.chartPreviousClose (that is the close before the 1y window)
     mu, sd = stats(c[-60:])
     return dict(price=price, prevClose=prev, changePct=(price - prev) / prev * 100,
-                sma50=sum(c[-50:]) / len(c[-50:]), sma200=sum(c[-200:]) / len(c[-200:]), mu=mu, sd=sd)
+                sma21=sum(c[-21:]) / len(c[-21:]), sma50=sum(c[-50:]) / len(c[-50:]), sma200=sum(c[-200:]) / len(c[-200:]), mu=mu, sd=sd)
 
 def fred(series, n=1):
     """Latest n valid observations, newest first. Over-fetches because FRED returns '.' placeholders
@@ -86,6 +87,126 @@ def fear_greed(vix):
         return dict(value=round(d["fear_and_greed"]["score"]), source="cnn", asOf=TODAY)
     except Exception:
         return dict(value=round(max(0, min(100, 100 - (vix - 12) / 23 * 100))), source="vix-proxy (CNN unavailable)", asOf=TODAY)
+
+# ---- Automatic consensus / ISM lookup (Claude API + web search). Optional: needs ANTHROPIC_API_KEY, otherwise nothing changes. ----
+CLAUDE_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+AI_MAX_SEARCHES = 4
+# id: (what to look up, plausible range, max gap vs the FRED actual (None = not on FRED, the lookup supplies the actual), typical surprise size)
+AI_SPEC = {
+    "cpi": ("US CPI, all items, year-over-year %, headline, as published by the BLS", (-2, 15), 0.12, 0.2),
+    "ppi": ("US PPI final demand, year-over-year %, headline, as published by the BLS", (-5, 25), 0.25, 0.35),
+    "pce": ("US core PCE price index, year-over-year %, as published by the BEA", (-1, 10), 0.08, 0.12),
+    "unemployment": ("US unemployment rate (U-3), %, as published by the BLS", (1, 15), 0.05, 0.2),
+    "gdp": ("US real GDP growth, quarter-over-quarter annualised %, latest estimate from the BEA", (-15, 15), 0.3, 0.4),
+    "nfp": ("US nonfarm payrolls, monthly change in thousands, headline, as published by the BLS", (-900, 900), 75, 80),
+    "retail": ("US retail sales, month-over-month %, headline, as published by the Census Bureau", (-5, 5), 0.25, 0.45),
+    "claims": ("US initial jobless claims, weekly, in thousands (US Department of Labor)", (100, 900), 6, 10),
+    "rates": ("the upper bound of the FOMC federal funds target range, %, after the latest FOMC meeting (the forecast is the consensus expectation for that decision)", (0, 12), 0.02, 0.25),
+    "pmi": ("ISM Manufacturing PMI (index level)", (25, 75), None, 1.5),
+    "ismServices": ("ISM Services PMI (index level)", (25, 75), None, 1.8),
+}
+
+def post_json(url, body, timeout=240):
+    data = json.dumps(body).encode()
+    hdr = {**UA, "content-type": "application/json", "x-api-key": CLAUDE_KEY, "anthropic-version": "2023-06-01"}
+    for attempt in (1, 2):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=hdr), timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if attempt == 1 and e.code in (429, 500, 529): time.sleep(25); continue
+            raise RuntimeError(f"HTTP {e.code}: {e.read()[:200].decode('utf-8', 'replace')}")
+
+def claude_lookup(k):
+    """One web-search lookup. Returns (parsed dict, set of URLs the search tool actually returned)."""
+    desc = AI_SPEC[k][0]
+    system = (f"Today is {TODAY}. You look up US macro data releases on the web and answer with ONE JSON object and nothing else. "
+              "Use only figures you read on web pages during this session, never memory or estimates. If a figure is not published, use null.")
+    user = (f"Find the most recent release of: {desc}. Return JSON with exactly these keys: "
+            '"release_date" (YYYY-MM-DD, the day it was published), "actual" (number), '
+            '"forecast" (the market consensus forecast for that same release, number or null), '
+            '"previous" (the prior-period value shown in coverage of that release, number or null), '
+            '"source_url" (the page where you read the forecast; if there is no forecast, the page for the actual). '
+            "Plain numbers only: no units, no % sign, no text.")
+    messages, urls, text = [{"role": "user", "content": user}], set(), ""
+    for _ in range(4):                                   # pause_turn = the API paused a long turn; resend to continue it
+        resp = post_json("https://api.anthropic.com/v1/messages", {
+            "model": CLAUDE_MODEL, "max_tokens": 1500, "system": system, "messages": messages,
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": AI_MAX_SEARCHES}]})
+        for b in resp.get("content", []):
+            if b.get("type") == "web_search_tool_result" and isinstance(b.get("content"), list):
+                urls |= {r["url"] for r in b["content"] if isinstance(r, dict) and r.get("url")}
+            elif b.get("type") == "text": text += b.get("text", "")
+        if resp.get("stop_reason") != "pause_turn": break
+        messages.append({"role": "assistant", "content": resp["content"]})
+    objs = [o for o in re.findall(r"\{[^{}]*\}", text) if '"release_date"' in o]
+    if not objs: raise ValueError("no JSON answer")
+    return json.loads(objs[-1]), urls
+
+def ai_validate(k, d, urls, fred_actual):
+    """Reject anything that is not clearly the right release, in range and backed by a page the search really returned."""
+    _, rng, tol, std = AI_SPEC[k]
+    num = lambda x: float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+    rel = dt.date.fromisoformat(str(d.get("release_date")))
+    if not (NOW.date() - dt.timedelta(days=110) <= rel <= NOW.date()): raise ValueError(f"release date {rel} out of window")
+    a, f, pv = num(d.get("actual")), num(d.get("forecast")), num(d.get("previous"))
+    if a is None or not rng[0] <= a <= rng[1]: raise ValueError(f"actual {d.get('actual')} out of range")
+    if f is not None and (not rng[0] <= f <= rng[1] or abs(f - a) > 6 * std): f = None           # wrong series / measure: drop the forecast
+    if pv is not None and not rng[0] <= pv <= rng[1]: pv = None
+    norm = lambda u: str(u).split("#")[0].rstrip("/")
+    src = norm(d.get("source_url", ""))
+    if not src or src not in {norm(u) for u in urls}: raise ValueError("source_url was not returned by the search")
+    if tol is not None:
+        if fred_actual is None or abs(a - fred_actual) > tol: raise ValueError(f"actual {a} does not match FRED {fred_actual}: a different release")
+    return dict(release=rel.isoformat(), actual=a, expected=f, previous=pv, source=src, fetched=TODAY, lastTry=TODAY)
+
+def ai_needed(k, e, ind):
+    if os.environ.get("FORCE_AI"): return True
+    if e is None: return True
+    if e.get("actual") is None: return e.get("lastTry") != TODAY                  # earlier attempt was rejected: retry once a day
+    if e.get("lastTry") == TODAY: return False
+    tol = AI_SPEC[k][2]
+    if tol is None:                                                               # ISM: published in the first days of the month
+        return NOW.day <= 7 and e.get("release", "") < TODAY[:8] + "01"
+    fa = ind.get("actual")
+    if fa is not None and abs(fa - e["actual"]) > tol: return True               # FRED shows a newer release than the cached one
+    return e.get("expected") is None and e.get("tries", 0) < 3                    # no forecast found yet: retry for a few days
+
+def ai_lookups(out, cache, st):
+    n_ok = n_bad = 0
+    for k in AI_SPEC:
+        ind, e = out["indicators"].get(k, {}), cache.get(k)
+        if not ai_needed(k, e, ind): continue
+        try:
+            d, urls = claude_lookup(k)
+            new = ai_validate(k, d, urls, ind.get("actual"))
+            new["tries"] = (e.get("tries", 0) + 1) if e and e.get("release") == new["release"] else 1
+            cache[k] = new; n_ok += 1
+        except Exception as ex:
+            n_bad += 1; st[f"ai_{k}"] = f"REJECTED: {ex}"
+            stub = e or {"actual": None, "release": ""}
+            stub["lastTry"] = TODAY; stub["tries"] = stub.get("tries", 0) + 1; cache[k] = stub
+    if n_ok + n_bad == 0: return
+    if n_bad and not n_ok: raise RuntimeError(f"all {n_bad} lookups rejected")
+
+def ai_apply(out, cache):
+    """Put cached lookups into the indicators. Returns {id: release date} for those that belong to the CURRENT release."""
+    ok = {}
+    for k, e in cache.items():
+        if k not in AI_SPEC or e.get("actual") is None: continue
+        ind, tol = out["indicators"].setdefault(k, {}), AI_SPEC[k][2]
+        if tol is None:                                   # ISM: actual and previous come from the lookup
+            ind["actual"] = e["actual"]
+            if e.get("previous") is not None: ind["previous"] = e["previous"]
+        else:                                             # FRED-backed: only use the forecast if it is for the release FRED shows
+            fa = ind.get("actual")
+            if fa is None or abs(fa - e["actual"]) > tol: continue
+        ind["expected"] = e.get("expected")               # None clears a stale forecast from the previous release
+        if e.get("expected") is not None: ind["expectedSource"] = e.get("source")
+        else: ind.pop("expectedSource", None)
+        ok[k] = e["release"]
+    return ok
 
 def main():
     path = os.path.join(HERE, "data.json")
@@ -145,6 +266,13 @@ def main():
         if failed: raise RuntimeError(" | ".join(failed))
     run("fred", fred_block)
 
+    # Automatic consensus / ISM (Claude API + web search). Cached, so most days make no API call at all.
+    acp = os.path.join(HERE, "auto_consensus.json")
+    ai_cache = json.load(open(acp)) if os.path.exists(acp) else {}
+    if CLAUDE_KEY: run("consensus_ai", lambda: ai_lookups(out, ai_cache, st))
+    ai_ok = ai_apply(out, ai_cache)
+    json.dump(ai_cache, open(acp, "w"), indent=1)
+
     def cot_block():
         for k, p in COT.items():
             try: out["cot"][k] = cot(p)
@@ -164,18 +292,23 @@ def main():
     cons = {}
     cp = os.path.join(HERE, "consensus.json")
     if os.path.exists(cp): cons = json.load(open(cp))
-    for k, v in cons.get("actual", {}).items(): out["indicators"].setdefault(k, {})["actual"] = v
-    for k, v in cons.get("expected", {}).items(): out["indicators"].setdefault(k, {})["expected"] = v
     as_of = cons.get("asOf", "1970-01-01")
+    for fld in ("actual", "expected"):
+        for k, v in cons.get(fld, {}).items():
+            if v is None or (k in ai_ok and as_of < ai_ok[k]): continue      # null = no opinion; the automatic value is for a newer release
+            out["indicators"].setdefault(k, {})[fld] = v
     for k, v in out["indicators"].items():
         old = prev.get("indicators", {}).get(k, {})
         if v.get("actual") != old.get("actual") or "releaseISO" not in v:
             v["releaseISO"] = TODAY
         else:
             v["releaseISO"] = old.get("releaseISO", TODAY)
-        v["releaseISO"] = cons.get("releaseISO", {}).get(k, v["releaseISO"])  # your real release dates win
+        rel_manual = cons.get("releaseISO", {}).get(k)
+        if k in ai_ok and not (rel_manual and as_of >= ai_ok[k]): v["releaseISO"] = ai_ok[k]    # the lookup found the real release date
+        elif rel_manual: v["releaseISO"] = rel_manual                          # your real release dates win
         v["releaseDate"] = dt.date.fromisoformat(v["releaseISO"]).strftime("%b %d")
         v["needsConsensus"] = v["releaseISO"] > as_of
+        if k in ai_ok and v.get("expected") is not None and v["releaseISO"] == ai_ok[k]: v["needsConsensus"] = False   # forecast verified for this release
         if k == "claims" and v.get("expected") is None: v["needsConsensus"] = False   # weekly: the 4-week-average proxy applies, so no weekly nag
 
 
@@ -212,7 +345,8 @@ def main():
         prevpt = next((q for q in reversed(pts[:-1]) if q[1] != last), None) if k == "rates" else pts[-2]
         if prevpt: out["indicators"][k]["previous"] = round(prevpt[1], 3); out["indicators"][k]["previousDate"] = prevpt[0]
     for k, v in cons.get("previous", {}).items():          # ISM PMIs are not on FRED: type the prior reading in consensus.json
-        out["indicators"].setdefault(k, {})["previous"] = v
+        if v is not None and not (k in ai_ok and out["indicators"].get(k, {}).get("previous") is not None):
+            out["indicators"].setdefault(k, {})["previous"] = v
 
     # Release log: one entry per indicator per release. An Expected value is only logged when it is current
     # (needsConsensus False), otherwise it may still belong to the previous release.
